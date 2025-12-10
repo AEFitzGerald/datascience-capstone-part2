@@ -1,0 +1,549 @@
+---
+title: "HarvardX PH125.9x Data Science Capstone completed by Anna FitzGerald"
+output:
+  pdf_document:
+    latex_engine: xelatex  # Uses system LaTeX (MacTeX/BasicTeX) or Tectonic; install one then Knit
+date: "2025-12-10"
+---
+<!-- Quick PDF setup (NO TinyTeX): Install either Tectonic (recommended) or MacTeX/BasicTeX, then Knit. -->
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  include = TRUE,   # show outputs by default so charts render
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+if (!require(tidyverse)) install.packages("tidyverse")
+if (!require(caret)) install.packages("caret", dependencies = TRUE)
+if (!require(ggplot2)) install.packages("ggplot2")
+if (!require(zoo)) install.packages("zoo")
+if (!require(ranger)) install.packages("ranger")
+if (!require(patchwork)) install.packages("patchwork")
+library(patchwork)
+library(tidyverse)
+library(caret)
+library(ggplot2)
+library(zoo)
+library(ranger)
+```
+
+
+# Overview 
+For the final capstone project I sought out a dataset concerning global energy consumption over time. I am interested in the demand of global energy, how much energy we generate, and what types of energy we generate. What I am also curious about is predicting aspects of energy with time as a dimension. 
+
+I found a clean dataset 'Yearly electricity data' on the Ember energy website [1]. (IMPORTANT: This is an active dataset so data may be added to by Ember energy by the time you read this and download the dataset). It ranges from years 2000 - 2024 (inclusive) and has energy stats per country/economy for categories 'Capacity', 'Electricity demand', 'Electricity generation', 'Electricity imports', and 'Power sector emissions'. These categories break down into subcategories like 'Fuel' or 'C02 intensity'. For each year a country/economy has many rows considering these categories, and within that seven distinct rows per the category 'Electricity generation' and sub variables 'Bioenergy', 'Coal', 'Gas', 'Hydro', 'Nuclear', 'Other Fossil', 'Other Renewables', 'Solar', and 'Wind', each with a TWh unit of measurement. I chose these observations of Electricity generation measured by Terrawat-hours (TWh) as my target unit to predict.
+
+What is the unit TWh? Terawatt-hours is a measurement of "Major energy production or consumption". There are 8,760 hours in a year and a gigawatt of energy "sustained over a year corresponds to 8.76 terawatt-hours of energy" [3]. One gigawatt sustained over a year is like 294 Utility-Scale Wind Turbines or 1.887 Million Photovoltaic (PV) Panels in operation for that entire year [2]. The electricity generation of a given country/economy can vary significantly, for example, in 2024 China generated a total of 10086.88 TWh while Mexico generated a total of 355.18 TWh. Breaking this down into the variables of 'Bioenergy', 'Coal', 'Gas', 'Hydro', 'Nuclear', 'Other Fossil', 'Other Renewables', 'Solar', and 'Wind' shows even more variation of TWh. 
+
+Moving forward we will call the overall dataset 'globalEnergyUse', the training data set 'trainSet', the validation set 'validationSet', and the final holdout test set 'testSet'. With the 'globalEnergyUse' dataset in hand I mapped out the steps that I would take to perform my analysis of the training set through to testing. Here is a highlevel overview of those steps before diving more into detail: 
+
+1) Located a clean dataset with a focus on global energy. 
+2) Explored the dataset to ensure a solid target variable unit to predict and enough features to utilize as predictors.
+3) Created data visuals of the variables of interest.
+4) Researched a random tree forest package to utilize.
+5) Prepped data into a trainSet, validationSet, and testSet. 
+6) Fit two models based on the trainSet.
+7) Validated the models on the validationSet.
+8) Added more lag and rolling stats to the datasets with no leakage between sets. 
+9) Repeated 6 + 7.
+10) Combined the trainSet and validationSet to make a finalTrainSet.
+11) Fit a model on the finalTrainSet.
+12) Tested the final holdout testSet.
+13) Analyzed results.
+
+By about step three I determined what types of models I wanted to explore, largely in part to two articles I found that evaluated machine learning algorithms for energy consumption [4] [5]. In both articles the best performing model is Extra Trees Regressors which is like Random Forests, but has more randomness at the tree node splits [5]. The first article mentions strong performance of Random Forest in wind power prediction, "Machine learning (ML) algorithms have been extensively applied to wind power prediction, showcasing diverse approaches and datasets...with Random Forest achieving the lowest Mean Absolute Percentage Error"[4]. And in the second article Random Forest preformed a close second to Extra Trees Regressors [5]. I chose to utilize a Random Forest model and a Random Forest model with extra trees for this project and I go into more detail in the Methods/analysis section.
+
+Below in the Methods/analysis section I will go over steps 3 - 11 and in the Results section I will go over steps 12-13 followed by the Conclusion. 
+
+# Methods/analysis 
+
+## Train set exploration. 
+
+_Note: In my .R script file this corresponds with section '2. Data Exploration' and section '3. Data Exploration of potential Train Set'._
+
+After observing the distinct features in the globalEnergyUse dataset and narrowing in on the ones of interest I created data visuals to broadly understand Electricity demand and Electricity generation over time through years 2000 - 2019. I did not look at years 2020-2024 years as I reserved them for the testSet. Because there are over 200 countries/economies in the data set, I grouped the data by Continent for this initial observation. 
+
+```{r data-prep, message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+
+url <- "https://storage.googleapis.com/emb-prod-bkt-publicdata/public-downloads/yearly_full_release_long_format.csv"
+destfile <- "yearly_full_release_long_format.csv"
+download.file(url, destfile, mode = "wb")
+globalEnergyUse <- read.csv(destfile)
+potentialTrainSet <- globalEnergyUse %>% 
+  filter(Year <= 2019 & 
+           !is.na(ISO.3.code) & trimws(ISO.3.code) != "" & 
+           Area.type == "Country or economy" & 
+           Category %in% c("Electricity generation","Electricity demand") &
+           Subcategory %in% c("Fuel","Demand") &
+           Unit %in% c("TWh")
+  ) %>% 
+  arrange(Year) %>%
+  select(Year,Category,Subcategory,Variable,Unit,Value,ISO.3.code,Continent)
+```
+
+
+
+
+```{r charts_demand, echo=FALSE, fig.height=5, fig.width=7, message=FALSE, warning=FALSE}
+
+demandByContinent <- potentialTrainSet %>% 
+  filter(Category == "Electricity demand" & Unit == "TWh") %>%
+  group_by(Continent,Year) %>% 
+  summarise(Value = sum(Value,na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = Year, y = Value, color = Continent)) +
+  geom_line(linewidth = 0.7,show.legend = TRUE) +
+  labs(
+    x = "Year",
+    y = "Electricity demand (TWh)",
+    title = "Electricity demand (TWh) by Continent (2000 - 2019)"
+  ) +
+  theme_minimal()
+
+
+wrap_plots(demandByContinent, ncol = 1)
+```
+
+### Observations of Electricity demand (TWh) by Continent 2000 - 2019
+
+- Asia's energy demand far exceeded the other continents and over time the demand increased sharply from ~5,000 TWh toward ~14,500 TWh.
+- North America and Europe had a relatively flat demand at approximately ~5,000 TWh.
+- Comparatively Africa and South America had low demand (below ~1,200 TWh) with a slight increase in demand.
+- Oceania has a flat demand in the hundreds of TWh.
+
+
+
+```{r charts_electricity_generation, echo=FALSE, fig.height=5, fig.width=7, message=FALSE, warning=FALSE}
+
+elecGeneration <- potentialTrainSet %>%
+  filter(Category == "Electricity generation", Unit == "TWh") %>%
+  group_by(Variable, Continent, Year) %>%
+  summarise(Value = sum(Value, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = Year, y = Value, color=Continent, linetype = Continent, group = Continent)) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ Variable, ncol = 2, scales = "free_y") +
+  labs(
+    x = "Year",
+    y = "Electricity Generation (TWh)",
+    title = "Electricity generation (TWh) by Energy Type and Continent (2000 - 2019)"
+  ) +
+  theme_minimal()
+
+wrap_plots(elecGeneration, ncol = 1)
+```
+
+### Observations of Electricity generation (TWh) by energy type and Continent 2000 - 2019
+
+_Note: the Y axis for each faceted chart has different intervals due to the varying TWh generation of each energy type._ 
+
+- Coal, Gas, Hydro, and Nuclear are the prominent sources of energy generation for the globe as a whole.
+- There are upward trends for Wind, Solar, and Bioenergy showing increases in generation. 
+
+ 
+Demand (TWh) vs Generation (TWh) by Continent (2000 - 2019)
+
+
+
+```{r charts_electricity_demand_generation, echo=FALSE, message=FALSE, warning=FALSE, fig.width=7, fig.height=5}
+
+demandVsGeneration <- potentialTrainSet %>%
+  filter((Category == "Electricity demand" & Unit == "TWh") | 
+           (Category == "Electricity generation" & Unit == "TWh")) %>%
+  mutate( Metric = case_when(
+    Category == "Electricity demand" ~ "Demand (TWh)",
+    Category == "Electricity generation" ~ "Generation (TWh)" )) %>%
+  group_by(Continent, Year, Metric) %>%
+  summarise(Value = sum(Value, na.rm = TRUE), .groups = "drop") 
+
+demandVsGeneration_plot <- ggplot(demandVsGeneration, aes(x = Year, y = Value, fill = Metric)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  facet_wrap(~ Continent, ncol = 3, scales = "free_y") +
+  labs(
+    x = "Year",
+    y = "TWh",
+    title = "Demand (TWh) vs Generation (TWh) by Continent (2000 - 2019)"
+  ) +
+  theme_minimal()
+
+
+wrap_plots(demandVsGeneration_plot, ncol = 1)
+```
+
+### Observations of Demand (TWh) vs Generation (TWh) by Continent (2000 - 2019)
+
+_Note: the Y axis for each faceted chart has different intervals due to the varying TWh generation of each energy type._ 
+- Demand and generation is increasing at a higher rate in Asia, Africa, and South America. 
+- For some years demand exceeded generation in Africa. 
+- Europe, North America, and Oceania have a relatively flat demand and generation. 
+- Overall generation meets demand. 
+
+
+## R Package selection for Random forests
+Due to my interest in Random forests that I described in the Overview, I searched for Random Forest packages that could handle a large amount of data by asking Google Gemini and Chat GPT 5 what are the top R packages for Random Forest. ranger was recommended as being fast for large datasets. Its stated in the Ranger documentation: 'Ranger is a fast implementation of random forests (Breiman 2001) or recursive partitioning, particularly suited for high dimensional data."[8]. 
+
+Because KWh is a numeric unit the tree type that ranger generates is a regression tree.[8] "A tree is basically a flow chart of yes or no questions...Regression and decision trees operate by predicting an outcome variable Y by partitioning the predictors...When the outcome is continuous, we call the method a regression tree...Regression trees create partitions recursively." "[7, see section "Classification and regression trees"]. 
+
+To satisfy the secondary model I introduce random splits and extra trees in a secondary model test. 
+ 
+
+## Splitting the datasets and adding TWh lag and rolling features 
+
+_Note: In my .R script file this corresponds with section '4. Data prep - trainSet, validationSet, and testSet'._
+
+Considering time I divided the globalEnergyUse dataset into three non-overlapping datasets. They are in chronological order and are filtered for 'Electricity generation' stats:
+
+- The train set holds years 2000 - 2013 (inclusive)
+- The validation set holds years 2014 - 2019 (inclusive)
+- The test set holds years 2020 - 2024 (inclusive)
+
+During my initial testing of the model I found that I was getting large errors - overall the model was making lower predictions and was not able to forecast the increases in energy consumption, especially for Asia. As seen in the initial data visualizations Asia's demand and generation was rising sharply from 2000-2019. I looked into how to forecast better and came across this talk, “Feature Engineering for Time Series Forecasting" [9] in which Manani goes over introducing lag (t-1) into the dataset. In this case, I introduced time dimensionality into the dataset as it relates to the changes in TWh; it can be thought of as smoothing the changes of TWh across the dataset by showing how the TWh changes over different time spans and in different ways. 
+
+To help the model understand electricity generation over time I revisited my datasets and added a lag column lagTWh. The lag of which is the TWh from the prior year added in a new column alongside the following year considering energy type. In addition I added a growthTWh column that is the ratio of change between the prior year observation of TWh and the year in hand. There are also rolling average and rolling standard deviation columns of TWh, which are computed from 3, 5, or 7 prior observations of the TWh of a given fuel type. These lags and rollings do not cross from trainSet to the validationSet, nor do they cross from these training sets to the testSet. Chat GPT 5 helped me with the rollapply methods and defined the align argument - the align = "right" tells the rollapply method to use the values up to and including the observation in hand, which I verified in the R documentation rollapply {zoo} help docs align "specifyies whether the index of the result should be left- or right-aligned or centered (default) compared to the rolling window of observations."
+
+
+When I introduced this dimensionality to my datasets I saw large improvements in the model, moving from RMSE in the hundreds of TWh to closer to 50 TWh. 
+
+
+## Training and Validating the model 
+
+Below I test 2 Models with the ranger package. One with variance-based split rule and the second with extratrees + random splits. 
+
+When testing Model 2 I got this error 'in line with the source mutations considering 'Error in ranger(TWh ~ ISO.3.code + Variable + Year + lagTWh + diffActualTWhAndLag + : Error: Missing value handling currently only implemented for gini and variance splitrules'. This indicated that I needed to ensure that my lag and rolling features all had values. So I added conditions to the datasets to ensure this. When I did this and retested the models Model 1 improved and Model 2 did not fail.  
+_Note: In my .R script file this corresponds with section '5. Validation Model Training and Testing using ranger Random Forest'._
+### Definition of the ranger() model arguments: 
+
+```{r charts_model_arguments, echo=TRUE, eval=FALSE}
+modelFit1 <- ranger(
+  TWh ~ ISO.3.code + Variable + Year + lagTWh + diffActualTWhAndLag +
+    growthTWh + rollMean3 + rollMean5 + rollMean7 + rollSD3 + rollSD5,
+  data = trainSet,
+  num.trees = 800,
+  min.node.size = 10,
+  importance = "permutation",
+  seed = 42
+)
+
+modelFit2 <- ranger(
+  TWh ~ ISO.3.code + Variable + Year + lagTWh + diffActualTWhAndLag +
+    growthTWh + rollMean3 + rollMean5 + rollMean7 + rollSD3 + rollSD5,
+  data = trainSet,
+  num.trees = 800,
+  min.node.size = 10,
+  num.random.splits = 5,
+  splitrule = "extratrees",
+  respect.unordered.factors = "order",
+  importance = "permutation",
+  seed = 42
+)
+```
+
+Key argument notes:
+- ISO.3.code: 3‑letter country/economy code; captures country‑specific patterns.
+- Variable: fuel type (Solar, Wind, Coal, Hydro, …) allowing different dynamics.
+- Year: calendar year; captures long‑term trends.
+- lagTWh: last year’s TWh (t−1).
+- diffActualTWhAndLag: year‑over‑year change, TWh_t − TWh_{t−1}.
+- growthTWh: ratio of change, (TWh_t − TWh_{t−1}) / max(TWh_{t−1}, ε).
+- rollMean3/5/7: trailing rolling averages (short/medium/long baselines).
+- rollSD3/5: trailing rolling standard deviations (near/medium‑term variability).
+- splitrule (Model 2): "extratrees" uses randomized candidate splits.
+- num.random.splits (Model 2): number of random splits per variable (here 5).
+- respect.unordered.factors: uses ordered representation for high‑cardinality factors (e.g., ISO.3.code).
+- importance: permutation importance.
+
+See [8] for full ranger argument reference.
+
+### Results of Model Fit 1 ranger
+
+
+- Type:                             Regression 
+- Number of trees:                  800 
+- Sample size:                      23923 
+- Number of independent variables:  11 
+- Mtry:                             3 
+- Target node size:                 10 
+- Variable importance mode:         permutation 
+- Splitrule:                        variance 
+- OOB prediction error (MSE):       85.6241 
+- R squared (OOB):                  0.9891255 
+
+
+### Results of Model Fit 2 ranger (random splits and extratrees)
+
+
+- Number of trees:                  800 
+- Sample size:                      23923 
+- Number of independent variables:  11 
+- Mtry:                             3 
+- Target node size:                 10 
+- Variable importance mode:         permutation 
+- Splitrule:                        extratrees 
+- Number of random splits:          5 
+- OOB prediction error (MSE):       87.90878 
+- R squared (OOB):                  0.9888353 
+
+For both models the type of model is regression because we are using TWh as the target variable to predict and it is numeric. The model creates 800 trees. The sample size is equal to the trainSet row size. The number of independent variables corresponds with the trainSet variables: ISO.3.code, Variable, Year, lagTWh, diffActualTWhAndLag, growthTWh, rollMean3, rollMean5, rollMean7, rollSD3, and rollSD5. Mtry is the number of variables randomly considered at each node when choosing a split. The target node size is 10 and this relates to the min.node.size set as an argument in the model; it controls when further splitting stops (the minimum observations allowed in a terminal node). The Variable importance mode with permutation "is to consider a variable important if it has a positive effect on the prediction performance" and the OOB (out-of-bag) prediction error (MSE) is calculated from a subsample "not included in the tree growing process" to inform prediction performance [12]. And finally there is R squared which is done on the out-of-bag subsamples, $R^2 = 1 - \frac{\sum ( y - \hat{y} )^2}{\sum (y - \bar{y})^2}$. 
+
+In the second model I introduced more randomness with the inclusion of extratrees and random splits. 
+
+
+#### Results from the Validation prediction testing of the model
+
+- Validation Results Model 1— RMSE: 11.0922
+- Validation Results Model 1— MAE: 0.5552
+- Validation Results Model 1— R^2: 0.9920
+
+- Validation Results Model 2— RMSE: 32.9141
+- Validation Results Model 2— MAE: 1.3751
+- Validation Results Model 2— R^2: 0.9293
+
+Model 1 and Model 2 performed extremely well, with Model 1 having better performance overall. RMSE is due to a few large outliers (e.g., Asia, big countries) that inflate squared errors (which will be seen in the final test data visual), but overall not extreme considering the large ranges of TWh generation over time considering country/continent. MAE is low, indicating the model is consistently accurate across both large and small countries with varying electricity generation (in the final test I will show the consistent accuracy of the model in a data visual). R^2 shows the model largely explained the variance of the data. Technically I could have moved ahead with either of these models but in my final testing I utilized the first model with variance split rule. To understand the extra reason why Model 2 slightly underperformed model 1 I would have to do deeper analysis beyond the time of this project.
+ 
+
+
+```{r final-data-prep, message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+
+## TRAIN SET, YEAR 2000 - 2013 (inclusive) ## 
+trainSet <- globalEnergyUse %>% 
+  filter(Year < 2014 & 
+           !is.na(ISO.3.code) & trimws(ISO.3.code) != "" & 
+           Area.type == "Country or economy" & Category == "Electricity generation" & 
+           Subcategory == "Fuel" & Unit == "TWh" ) %>%
+  group_by(ISO.3.code, Variable) %>%
+  arrange(Year, .by_group = TRUE) %>%
+  mutate(
+    TWh = Value, 
+    lagTWh = lag(TWh, 1L),
+    diffActualTWhAndLag = TWh - lagTWh,
+    growthTWh = (TWh - lagTWh) / pmax(lagTWh, 1e-6),
+    rollMean3 = rollapply(TWh, 3, mean, align = "right", fill = NA),
+    rollMean5 = rollapply(TWh, 5, mean, align = "right", fill = NA),
+    rollMean7 = rollapply(TWh, 7, mean, align = "right", fill = NA),
+    rollSD3  = rollapply(TWh, 3, sd, align = "right", fill = NA),
+    rollSD5  = rollapply(TWh, 5, sd,   align = "right", fill = NA)
+  ) %>%
+  ungroup() %>%
+  arrange(Year) %>% 
+  filter(!is.na(lagTWh)) %>%
+  select(Year,Category,Variable,TWh,lagTWh,diffActualTWhAndLag,
+         growthTWh,rollMean3,rollMean5,rollMean7,rollSD3,rollSD5,ISO.3.code,Continent)
+
+## Ensure no missing values for these lag and rolling features
+  trainSet <- trainSet %>% mutate(
+    rollMean3 = ifelse(is.na(rollMean3), ifelse(!is.na(lagTWh), lagTWh, TWh), rollMean3),
+    rollMean5 = ifelse(is.na(rollMean5), rollMean3, rollMean5),
+    rollMean7 = ifelse(is.na(rollMean7), rollMean5, rollMean7),
+    rollSD3   = ifelse(is.na(rollSD3), 0, rollSD3),
+    rollSD5   = ifelse(is.na(rollSD5), 0, rollSD5)
+  )
+
+
+## VALIDATION SET, YEAR 2014 - 2019 (inclusive) ## 
+validationSet <- globalEnergyUse %>% 
+  filter(Year >= 2014 & Year < 2020 & 
+           !is.na(ISO.3.code) & trimws(ISO.3.code) != "" & 
+           Area.type == "Country or economy" & Category == "Electricity generation" & 
+           Subcategory == "Fuel" & Unit == "TWh" ) %>%
+  group_by(ISO.3.code, Variable) %>%
+  arrange(Year, .by_group = TRUE) %>%
+  mutate(
+    TWh = Value, 
+    lagTWh = lag(TWh, 1L), 
+    diffActualTWhAndLag = TWh - lagTWh, 
+    growthTWh = (TWh - lagTWh) / pmax(lagTWh, 1e-6),
+    rollMean3 = rollapply(TWh, 3, mean, align = "right", fill = NA),
+    rollMean5 = rollapply(TWh, 5, mean, align = "right", fill = NA),
+    rollMean7 = rollapply(TWh, 7, mean, align = "right", fill = NA),
+    rollSD3  = rollapply(TWh, 3, sd, align = "right", fill = NA),
+    rollSD5  = rollapply(TWh, 5, sd,   align = "right", fill = NA)
+  ) %>%
+  ungroup() %>%
+  arrange(Year) %>% 
+  filter(!is.na(lagTWh)) %>%
+  select(Year,Category,Variable,TWh,lagTWh,diffActualTWhAndLag,
+         growthTWh,rollMean3,rollMean5,rollMean7,rollSD3,rollSD5,ISO.3.code,Continent)
+
+
+  ## Ensure no missing values for these lag and rolling features
+  validationSet <- validationSet %>% mutate(
+    rollMean3 = ifelse(is.na(rollMean3), ifelse(!is.na(lagTWh), lagTWh, TWh), rollMean3),
+    rollMean5 = ifelse(is.na(rollMean5), rollMean3, rollMean5),
+    rollMean7 = ifelse(is.na(rollMean7), rollMean5, rollMean7),
+    rollSD3   = ifelse(is.na(rollSD3), 0, rollSD3),
+    rollSD5   = ifelse(is.na(rollSD5), 0, rollSD5)
+  )
+
+
+## TEST SET, YEAR 2020 - 2024 (inclusive) ## 
+testSet <- globalEnergyUse %>% 
+  filter(Year >= 2020 & 
+           !is.na(ISO.3.code) & trimws(ISO.3.code) != "" & 
+           Area.type == "Country or economy" & Category == "Electricity generation" & 
+           Subcategory == "Fuel" & Unit == "TWh" ) %>%
+  group_by(ISO.3.code, Variable) %>%
+  arrange(Year, .by_group = TRUE) %>%
+  mutate(
+    TWh = Value,
+    lagTWh = lag(TWh, 1L),
+    diffActualTWhAndLag = TWh - lagTWh,
+    growthTWh = (TWh - lagTWh) / pmax(lagTWh, 1e-6),
+    rollMean3 = rollapply(TWh, 3, mean, align = "right", fill = NA),
+    rollMean5 = rollapply(TWh, 5, mean, align = "right", fill = NA),
+    rollMean7 = rollapply(TWh, 7, mean, align = "right", fill = NA),
+    rollSD3  = rollapply(TWh, 3, sd, align = "right", fill = NA),
+    rollSD5  = rollapply(TWh, 5, sd,   align = "right", fill = NA) 
+  ) %>%
+  ungroup() %>%
+  arrange(Year) %>% 
+  filter(!is.na(lagTWh)) %>%
+  select(Year,Category,Variable,TWh,lagTWh,diffActualTWhAndLag,
+         growthTWh,rollMean3,rollMean5,rollMean7,rollSD3,rollSD5,ISO.3.code,Continent)
+  
+## Ensure no missing values for these lag and rolling features
+  testSet <- testSet %>% mutate(
+    rollMean3 = ifelse(is.na(rollMean3), ifelse(!is.na(lagTWh), lagTWh, TWh), rollMean3),
+    rollMean5 = ifelse(is.na(rollMean5), rollMean3, rollMean5),
+    rollMean7 = ifelse(is.na(rollMean7), rollMean5, rollMean7),
+    rollSD3   = ifelse(is.na(rollSD3), 0, rollSD3),
+    rollSD5   = ifelse(is.na(rollSD5), 0, rollSD5)
+  )
+
+
+trainSet <- trainSet %>% 
+  filter( ISO.3.code != "VNM") 
+trainCountryCodeDistinct <- trainSet %>% distinct(ISO.3.code) 
+validationSet <- validationSet %>% 
+  filter( ISO.3.code != "ESH") 
+valCountryCodeDistinct <- validationSet %>% distinct(ISO.3.code) 
+testSet <- testSet %>% 
+  filter( ISO.3.code != "ESH") 
+testCountryCodeDistinct <- testSet %>% distinct(ISO.3.code) 
+
+
+finalTrain <- rbind(trainSet, validationSet)
+
+modelFit <- ranger( TWh ~  
+                      ISO.3.code + 
+                      Variable + 
+                      Year + 
+                      lagTWh + 
+                      diffActualTWhAndLag + 
+                      growthTWh + 
+                      rollMean3 + 
+                      rollMean5 + 
+                      rollMean7 + 
+                      rollSD3 +
+                      rollSD5,
+                    data = finalTrain, 
+                    num.trees = 800, 
+                    min.node.size = 10, 
+                    importance = "permutation", 
+                    seed = 42)
+
+predict <- predict(modelFit, data=testSet)
+
+testResults <- testSet %>% 
+  mutate(TWh_pred = predict$predictions,
+         residual = TWh - TWh_pred,
+         abs_err = abs(residual)) 
+
+
+```
+
+
+
+# Results 
+
+_Note: In my .R code file this corresponds with section '6. finalTrainSet Model Training and Testing using ranger Random Forest'._
+
+- R squared (OOB): 0.989298 
+- Final Results — RMSE: 40.6891
+- Final Results — MAE: 1.6743
+- Final Results — R²: 0.9406
+
+In the 'Predicted vs Actual TWh (log1p-transformed)' chart below it is evidenced that the model performed consistently well overall. In the lowest values of TWh the model has outliers that predict somewhat higher values of TWh, likely due to smaller countries that don't generate as much energy. As TWh increases there are a few outliers close to the regression line. At the highest values of TWh the actual values were higher than the predicted values, due to the model not fully forecasting the increase of generation for large countries in Asia. 
+
+
+```{r charts_final_testing1, echo=FALSE, fig.height=5, fig.width=7, message=FALSE, warning=FALSE}
+
+predVsActual <- ggplot(testResults, aes(x = log1p(TWh_pred), y = log1p(TWh))) +
+  geom_point(alpha = 0.6) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+  scale_x_continuous(
+    breaks = seq(0, ceiling(max(log1p(testResults$TWh_pred), na.rm = TRUE)), by = 2),
+    labels = function(b) prettyNum(expm1(b), big.mark = ","),
+    name = "Predicted TWh"
+  ) +
+  scale_y_continuous(
+    breaks = seq(0, ceiling(max(log1p(testResults$TWh), na.rm = TRUE)), by = 2),
+    labels = function(b) prettyNum(expm1(b), big.mark = ","),
+    name = "Actual TWh"
+  ) +
+  labs(title = "Predicted vs Actual TWh (log1p-transformed)") +
+  theme_minimal()
+
+totals <- testResults %>%
+  group_by(Year) %>%
+  summarise(
+    TWh_actual = sum(TWh, na.rm = TRUE),
+    TWh_pred_total = sum(TWh_pred, na.rm = TRUE)
+  )
+wrap_plots(predVsActual, ncol = 1)
+```
+
+In the 'Total Actual vs Predicted TWh by Year' the model demonstrates it learned the changes of Electricity generation over time, as seen by total predicted TWh coming just under the actual total TWh per year.
+
+```{r charts_final_testing2, echo=FALSE, fig.height=5, fig.width=7, message=FALSE, warning=FALSE}
+totals <- ggplot(totals, aes(x = Year)) +
+  geom_col(aes(y = TWh_actual, fill = "Actual"), alpha = 0.5) +
+  geom_line(aes(y = TWh_pred_total, color = "Predicted"), linewidth = 1.1) +
+  geom_point(aes(y = TWh_pred_total, color = "Predicted"), size = 1.8) +
+  scale_fill_manual(values = c(Actual = "#4C78A8")) +
+  scale_color_manual(values = c(Predicted = "#E45756")) +
+  labs(title = "Total Actual vs Predicted TWh by Year",
+       x = "Year", y = "TWh", fill = NULL, color = NULL) +
+  theme_minimal()
+  
+wrap_plots(totals, ncol = 1)
+```
+
+
+
+ # Conclusion 
+In conclusion, the model learned electricity generation well across countries and fuel types, with strong out‑of‑bag R² (~0.989) and final test R² (~0.941). The low MAE on validation and test shows the model overall made consistently strong predictions, while RMSE reflects a handful of large outliers (mostly in Asia’s high‑growth countries). Adding lag(TWh), year‑over‑year change, growth, and trailing rolling means/standard deviation helped the model forecast, moving errors from the hundreds of TWh down to ~40 TWh. The test visuals show the model tracks totals closely.
+
+Future improvements include:
+
+- Learning how to tune the ranger arguments like mtry. 
+- There are a lot of small values of TWh so adding logic to handle these near-zero values in the features. 
+- Spending more time with the differences between continents/countries and adding logic to account for this in the rolling features.
+- More theory on Random Forests and Extra Trees
+
+
+# References
+[1] Ember, “Yearly full release (long format) dataset.” [Online]. Available: https://storage.googleapis.com/emb-prod-bkt-publicdata/public-downloads/yearly_full_release_long_format.csv. Accessed: Dec. 7, 2025.
+
+[2] U.S. Department of Energy, “How much power is 1 gigawatt?,” Office of Clean Energy Demonstrations (CMEI). [Online]. Available: https://www.energy.gov/cmei/articles/how-much-power-1-gigawatt. Accessed: Dec. 6, 2025.
+
+[3] Wikipedia contributors, “Kilowatt-hour,” Wikipedia, The Free Encyclopedia. [Online]. Available: https://en.wikipedia.org/wiki/Kilowatt-hour. Accessed: Dec. 7, 2025.
+
+[4] Nature, “The researchers combined a DRL … (energy management optimisation),” Scientific Reports. [Online]. Available: https://www.nature.com/articles/s41598-025-94946-7. Accessed: Dec. 7, 2025.
+
+[5] E3S Web of Conferences, “E3S Conference proceedings (EREGCE 2022),” E3S Web Conf., vol. 353, 02002. [Online]. Available: https://www.e3s-conferences.org/articles/e3sconf/pdf/2022/17/e3sconf_eregce2022_02002.pdf. Accessed: Dec. 7, 2025.
+
+[6] F. Abdulazeez, “Understanding Decision Tree Regressor—An in-depth intuition,” Medium. [Online]. Available: https://farshadabdulazeez.medium.com/understanding-decision-tree-regressor-an-in-depth-intuition-a1d3af182efd. Accessed: Dec. 7, 2025.
+
+[7] R. A. Irizarry, Introduction to Data Science: Data Analysis and Prediction Algorithms with R, Online ed., 2024. [Online]. Available: https://rafalab.github.io/dsbook/. Accessed: Nov. 28, 2025.
+
+[8] M. N. Wright and A. Ziegler, “ranger function reference,” CRAN. [Online]. Available: https://cran.r-project.org/web/packages/ranger/refman/ranger.html. Accessed: Dec. 7, 2025.
+
+[9] K. Manani, “Feature Engineering for Time Series Forecasting,” PyData London 2022, YouTube, video. Available: https://www.youtube.com/watch?v=9QtL7m3YS9I. Accessed: Dec. 8, 2025.
+
+[10] Tidyverse Team, “lead, lag,” dplyr Reference, dplyr.tidyverse.org. [Online]. Available: https://dplyr.tidyverse.org/reference/lead-lag.html. Accessed: Dec. 8, 2025.
+
+[11] A. Zubair, “How to forecast time series using lags,” Medium, Sep. 26, 2019. [Online]. Available: https://medium.com/data-science/how-to-forecast-time-series-using-lags-5876e3f7f473. Accessed: Dec. 8, 2025.
+
+[12] G. Biau and E. Scornet, “A random forest guided tour,” BMC Bioinformatics, vol. 17, no. 1, p. 307, 2016. [Online]. Available: https://link.springer.com/content/pdf/10.1186/s12859-016-0995-8.pdf. Accessed: Dec. 10, 2025.
+
+_Note—ChatGPT‑5 was used to help define statistical terms and assist with final edits; outputs were manually verified._
+
+
